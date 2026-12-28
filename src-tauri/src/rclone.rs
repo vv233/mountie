@@ -323,10 +323,37 @@ fn save_entries(app: &AppHandle, entries: &[MountEntry]) {
     }
 }
 
+/// Remotes saved by earlier versions may lack the Nextcloud vendor; add it
+/// before mounting, so uploads that got stuck go through. Best-effort.
+async fn upgrade_remotes(app: &AppHandle, state: &RcloneState) {
+    let Ok(dump) = rc_call(state, "config/dump", json!({})).await else {
+        return;
+    };
+    for (name, cfg) in dump.as_object().into_iter().flatten() {
+        let kind = cfg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(params) = nextcloud_upgrade(kind, cfg) {
+            let done = rc_call(
+                state,
+                "config/update",
+                json!({
+                    "name": name,
+                    "parameters": params,
+                    "opt": { "nonInteractive": true }
+                }),
+            )
+            .await;
+            if done.is_ok() {
+                push_log(app, format!("{name} is a Nextcloud: big files now upload in chunks"));
+            }
+        }
+    }
+}
+
 /// Re-mount everything that was mounted last time. Best-effort: failures (e.g. a
 /// deleted remote) are ignored so a single bad entry can't block startup.
 pub async fn restore_mounts(app: &AppHandle) {
     let state = app.state::<RcloneState>();
+    upgrade_remotes(app, &state).await;
     // Track what's free up front and consume as we go, so restoring several
     // mounts can't hand out the same letter twice.
     let mut free = free_drive_letters();
@@ -503,6 +530,36 @@ pub async fn list_remotes(state: State<'_, RcloneState>) -> Result<Vec<RemoteInf
     Ok(remotes)
 }
 
+/// True for a Nextcloud files URL, e.g. `https://host/remote.php/dav/files/me/`.
+/// rclone only accepts this form when it uploads in chunks.
+fn is_nextcloud_files_url(url: &str) -> bool {
+    url.split_once("/remote.php/dav/files/")
+        .is_some_and(|(_, user)| !user.trim_matches('/').is_empty())
+}
+
+/// What a WebDAV remote needs so that big files go up in pieces. Without
+/// `vendor = nextcloud` rclone sends each file as one request, and proxies with
+/// a body limit (Cloudflare: 100 MB) reject everything larger: the file then
+/// sits in the local cache forever while the drive already shows it.
+/// `None` if nothing has to change; an explicit vendor is never overridden.
+fn nextcloud_upgrade(kind: &str, cfg: &Value) -> Option<Value> {
+    let text = |k: &str| cfg.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+    if kind != "webdav" || !text("vendor").is_empty() || !is_nextcloud_files_url(text("url")) {
+        return None;
+    }
+    Some(json!({ "vendor": "nextcloud" }))
+}
+
+/// `params` as entered in the form, completed by `nextcloud_upgrade`.
+fn with_nextcloud(kind: &str, mut params: Value) -> Value {
+    if let (Some(Value::Object(extra)), Some(map)) =
+        (nextcloud_upgrade(kind, &params), params.as_object_mut())
+    {
+        map.extend(extra);
+    }
+    params
+}
+
 /// Create (or overwrite) a remote. `params` is the backend-specific config map,
 /// e.g. `{ "url": "...", "user": "...", "pass": "..." }` for WebDAV.
 #[tauri::command]
@@ -512,6 +569,7 @@ pub async fn create_remote(
     kind: String,
     params: Value,
 ) -> Result<(), String> {
+    let params = with_nextcloud(&kind, params);
     rc_call(
         &state,
         "config/create",
@@ -537,6 +595,7 @@ pub async fn test_remote(
     params: Value,
 ) -> Result<u32, String> {
     const TEMP: &str = "__mountie_conntest";
+    let params = with_nextcloud(&kind, params);
 
     // Create the throwaway remote (obscures any password just like the real one).
     rc_call(
@@ -1030,6 +1089,27 @@ mod tests {
         assert_eq!(mount["NetworkMode"], json!(true));
         #[cfg(not(target_os = "windows"))]
         assert!(mount.get("NetworkMode").is_none());
+    }
+
+    #[test]
+    fn nextcloud_is_recognised_by_its_url() {
+        let nc = "https://host/remote.php/dav/files/me/";
+        let made = with_nextcloud("webdav", json!({ "url": nc, "user": "me" }));
+        assert_eq!(made["vendor"], json!("nextcloud"));
+        assert_eq!(made["user"], json!("me"));
+        // An empty form field counts as "not set"...
+        assert!(nextcloud_upgrade("webdav", &json!({ "url": nc, "vendor": "" })).is_some());
+        // ...an explicit choice does not.
+        assert!(nextcloud_upgrade("webdav", &json!({ "url": nc, "vendor": "other" })).is_none());
+    }
+
+    #[test]
+    fn other_remotes_are_left_alone() {
+        for url in ["https://host/dav", "https://host/remote.php/dav", "https://host/remote.php/dav/files/", ""] {
+            assert!(nextcloud_upgrade("webdav", &json!({ "url": url })).is_none(), "{url}");
+        }
+        let nc = json!({ "url": "https://host/remote.php/dav/files/me" });
+        assert!(nextcloud_upgrade("sftp", &nc).is_none());
     }
 
     #[test]
